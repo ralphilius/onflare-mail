@@ -9,8 +9,7 @@ export default defineConfig({
       miniflare: {
         bindings: {
           ROOT_API_KEY: "test-root-key",
-          INTERNAL_SIGNING_SECRET: "test-signing-secret",
-          PUBLIC_BASE_URL: "http://localhost:8787",
+          ADMIN_INITIAL_PASSWORD: "test-admin-password-long-enough",
         },
       },
     })),

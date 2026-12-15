@@ -1,10 +1,26 @@
 import type { Address, Email } from "postal-mime";
+import { addressParser } from "postal-mime";
+
+// A display name can stay bare only when it is a sequence of RFC 5322 atoms separated
+// by single spaces. Anything else — angle brackets, quotes, @ signs, commas, control
+// characters — must be emitted as a quoted string, or the flattened form becomes
+// ambiguous and a later parse can misread the name as the address.
+function quoteDisplayName(name: string): string {
+  if (/^[A-Za-z0-9!#$%&'*+\-/=?^_`{|}~.]+(?: [A-Za-z0-9!#$%&'*+\-/=?^_`{|}~.]+)*$/.test(name)) return name;
+  return `"${name.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
 
 export function formatAddress(address: Address | undefined): string {
   if (!address) return "";
   if (address.group) return address.group.map((item) => formatAddress(item)).filter(Boolean).join(", ");
   if (!address.address) return "";
-  return address.name ? `${address.name} <${address.address}>` : address.address;
+  if (address.name) return `${quoteDisplayName(address.name)} <${address.address}>`;
+  // A bare address containing structural operators or whitespace must keep its angle
+  // brackets: without them a reparse reads `:`/`;`/`,` as top-level group or list
+  // operators and the round-trip retargets to a different mailbox. Lenient parsers
+  // accept such addresses inside brackets, so brackets are what made them inert.
+  if (/[\s,;:"<>]/.test(address.address)) return `<${address.address}>`;
+  return address.address;
 }
 
 export function formatAddresses(addresses: Address[] | undefined): string[] {
@@ -14,9 +30,72 @@ export function formatAddresses(addresses: Address[] | undefined): string[] {
   }).filter(Boolean);
 }
 
+// Extracts the first mailbox address with a real RFC 5322 parser rather than a bracket
+// regex: naive extraction selects angle brackets inside quoted display names or quoted
+// local parts, which lets a crafted inbound header retarget replies. Case is preserved;
+// callers comparing addresses lowercase the result themselves.
+export function parseFirstAddress(value: string): string {
+  if (!value) return "";
+  const flatten = (addresses: Address[]): string => {
+    for (const address of addresses) {
+      if (address.group) {
+        const nested = flatten(address.group);
+        if (nested) return nested;
+      } else if (address.address) {
+        return address.address.trim();
+      }
+    }
+    return "";
+  };
+  // addressParser is total (no throw paths); input that yields no mailbox at all is
+  // not an address, so it drops to empty rather than passing garbage through verbatim
+  // as a would-be recipient. Derivation filters empties out of recipient lists.
+  return flatten(addressParser(value));
+}
+
+// Derivation never descends into groups. Bare operator garbage left over in legacy
+// rows — `attacker@evil.com:target@thirdparty.com` — parses as group syntax whose
+// member is the attacker's retargeting fragment, so any group-nested mailbox is
+// poisoned by construction. Legitimate group syntax in real mail is rare, and losing
+// its members from reply-all is the safe direction. Top-level mailboxes only.
+export function parseFirstTopLevelAddress(value: string): string {
+  if (!value) return "";
+  for (const entry of addressParser(value)) {
+    if (entry.group) continue;
+    if (entry.address) return entry.address.trim();
+  }
+  return "";
+}
+
 export function extractAddress(value: string): string {
-  const match = value.match(/<([^<>]+)>/);
-  return (match?.[1] ?? value).trim().toLowerCase();
+  return parseFirstAddress(value).toLowerCase();
+}
+
+// A deliverable addr-spec can contain structural operators (whitespace, , ; : " < >)
+// only inside a quoted-string local part. postal-mime parses leniently, so operator
+// characters at the top level of a parsed address prove malformed input that other
+// parsers — including the outbound provider's — read differently, a retargeting
+// vector when such an address is stored and re-derived a generation later. Quoted
+// sections are blanked out before the check so valid quoted local parts survive.
+export function isPlausibleAddrSpec(value: string): boolean {
+  let residue = "";
+  let index = 0;
+  while (index < value.length) {
+    const char = value[index]!;
+    if (char === "\"") {
+      index += 1;
+      while (index < value.length && value[index] !== "\"") {
+        index += value[index] === "\\" ? 2 : 1;
+      }
+      if (index >= value.length) return false;
+      index += 1;
+      residue += "Q";
+    } else {
+      residue += char;
+      index += 1;
+    }
+  }
+  return residue.length > 0 && !/[\s,;:"<>]/.test(residue);
 }
 
 export function parseMessageIds(value: string | undefined): string[] {

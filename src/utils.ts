@@ -88,11 +88,6 @@ export function normalizeEmail(value: string): string {
   return value.trim().toLowerCase();
 }
 
-export function extractEmailAddress(value: string): string {
-  const bracketed = value.match(/<([^<>]+)>/);
-  return (bracketed?.[1] ?? value).trim();
-}
-
 export function isValidEmail(value: string): boolean {
   return /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(value);
 }

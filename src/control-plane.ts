@@ -1,6 +1,9 @@
 import { controlPlaneDb } from "./control-plane-client";
 import { nowIso, parseJsonObject, randomToken, sha256Hex, timingSafeStringEqual } from "./utils";
 
+export const DEFAULT_ORGANIZATION_ID = "org_default";
+export const DEFAULT_POD_ID = "00000000-0000-4000-8000-000000000000";
+
 export type InboxRow = {
   inbox_id: string;
   organization_id: string;
@@ -18,7 +21,15 @@ export type InboxRow = {
 export async function ensureDefaultOrganization(env: Env): Promise<void> {
   await controlPlaneDb(env).prepare(
     "INSERT OR IGNORE INTO organizations (id, name, created_at) VALUES (?, ?, ?)",
-  ).bind(env.DEFAULT_ORGANIZATION_ID, "Default Organization", nowIso()).run();
+  ).bind(DEFAULT_ORGANIZATION_ID, "Default Organization", nowIso()).run();
+}
+
+export async function resolveRootApiKey(env: Env): Promise<string> {
+  return env.ROOT_API_KEY ?? controlPlaneDb(env).getOrCreateDeploymentSecret("root_api_key");
+}
+
+export async function resolveSigningSecret(env: Env): Promise<string> {
+  return env.INTERNAL_SIGNING_SECRET ?? controlPlaneDb(env).getOrCreateDeploymentSecret("internal_signing_secret");
 }
 
 export async function authenticate(request: Request, env: Env): Promise<{ organizationId: string } | null> {
@@ -29,8 +40,9 @@ export async function authenticate(request: Request, env: Env): Promise<{ organi
 
   await ensureDefaultOrganization(env);
 
-  if (env.ROOT_API_KEY && await timingSafeStringEqual(token, env.ROOT_API_KEY)) {
-    return { organizationId: env.DEFAULT_ORGANIZATION_ID };
+  const rootKey = await resolveRootApiKey(env);
+  if (await timingSafeStringEqual(token, rootKey)) {
+    return { organizationId: DEFAULT_ORGANIZATION_ID };
   }
 
   const keyHash = await sha256Hex(token);
@@ -44,9 +56,9 @@ export async function authenticate(request: Request, env: Env): Promise<{ organi
   return { organizationId: row.organization_id };
 }
 
-export function serializeInbox(row: InboxRow, podId: string): Record<string, unknown> {
+export function serializeInbox(row: InboxRow): Record<string, unknown> {
   return {
-    pod_id: podId,
+    pod_id: DEFAULT_POD_ID,
     inbox_id: row.inbox_id,
     email: row.email,
     ...(row.display_name ? { display_name: row.display_name } : {}),

@@ -58,6 +58,32 @@ function createServer(callApi: McpApiCaller): McpServer {
     }),
   }, async ({ inbox_id, message_id }) => callApiTool(callApi, `${inboxPath(inbox_id)}/messages/${encodeURIComponent(message_id)}`));
 
+  server.registerTool("search_messages", {
+    description:
+      "Search messages in an inbox. The free-text query matches subject and body content; combine with structured filters for sender, recipient, subject, date range, direction, and attachments.",
+    inputSchema: z.object({
+      inbox_id: z.string().min(1),
+      q: z.string().optional(),
+      from: z.string().optional(),
+      to: z.string().optional(),
+      subject: z.string().optional(),
+      date_start: z.string().optional(),
+      date_end: z.string().optional(),
+      direction: z.enum(["inbound", "outbound"]).optional(),
+      has_attachment: z.boolean().optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    }),
+  }, async ({ inbox_id, limit, has_attachment, ...filters }) => {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(filters)) {
+      if (value !== undefined) params.set(key, String(value));
+    }
+    if (has_attachment !== undefined) params.set("has_attachment", String(has_attachment));
+    if (limit) params.set("limit", String(limit));
+    const suffix = params.size ? `?${params.toString()}` : "";
+    return callApiTool(callApi, `${inboxPath(inbox_id)}/messages/search${suffix}`);
+  });
+
   server.registerTool("send_message", {
     description: "Send an email message from an inbox.",
     inputSchema: z.object({
@@ -97,6 +123,78 @@ function createServer(callApi: McpApiCaller): McpServer {
       thread_id: z.string().min(1),
     }),
   }, async ({ inbox_id, thread_id }) => callApiTool(callApi, `${inboxPath(inbox_id)}/threads/${encodeURIComponent(thread_id)}`));
+
+  server.registerTool("list_drafts", {
+    description: "List drafts in an inbox, most recently updated first. Items include recipients, subject, and preview but not full bodies.",
+    inputSchema: z.object({
+      inbox_id: z.string().min(1),
+      limit: z.number().int().min(1).max(100).optional(),
+    }),
+  }, async ({ inbox_id, limit }) => callApiTool(callApi, `${inboxPath(inbox_id)}/drafts${limit ? `?limit=${limit}` : ""}`));
+
+  server.registerTool("create_draft", {
+    description:
+      "Create a draft email in an inbox without sending it. Supply in_reply_to to draft a reply whose recipients, subject, and threading derive from the referenced message. A human or the operator can review and send it later.",
+    inputSchema: z.object({
+      inbox_id: z.string().min(1),
+      to: z.array(z.string()).optional(),
+      cc: z.array(z.string()).optional(),
+      bcc: z.array(z.string()).optional(),
+      subject: z.string().optional(),
+      text: z.string().optional(),
+      html: z.string().optional(),
+      in_reply_to: z.string().optional(),
+      reply_all: z.boolean().optional(),
+      client_id: z.string().optional(),
+      labels: z.array(z.string()).optional(),
+    }),
+  }, async ({ inbox_id, ...body }) => callApiTool(callApi, `${inboxPath(inbox_id)}/drafts`, { method: "POST", body }));
+
+  server.registerTool("get_draft", {
+    description: "Get a draft with its full body content.",
+    inputSchema: z.object({
+      inbox_id: z.string().min(1),
+      draft_id: z.string().min(1),
+    }),
+  }, async ({ inbox_id, draft_id }) => callApiTool(callApi, `${inboxPath(inbox_id)}/drafts/${encodeURIComponent(draft_id)}`));
+
+  server.registerTool("update_draft", {
+    description:
+      "Edit fields on an existing draft. Omitted fields stay unchanged; passing null (or an empty array for recipient fields) clears a field.",
+    inputSchema: z.object({
+      inbox_id: z.string().min(1),
+      draft_id: z.string().min(1),
+      to: z.array(z.string()).nullable().optional(),
+      cc: z.array(z.string()).nullable().optional(),
+      bcc: z.array(z.string()).nullable().optional(),
+      subject: z.string().nullable().optional(),
+      text: z.string().nullable().optional(),
+      html: z.string().nullable().optional(),
+      labels: z.array(z.string()).nullable().optional(),
+    }),
+  }, async ({ inbox_id, draft_id, ...body }) => {
+    const patch: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(body)) {
+      if (value !== undefined) patch[key] = value;
+    }
+    return callApiTool(callApi, `${inboxPath(inbox_id)}/drafts/${encodeURIComponent(draft_id)}`, { method: "PATCH", body: patch });
+  });
+
+  server.registerTool("delete_draft", {
+    description: "Discard a draft without sending it.",
+    inputSchema: z.object({
+      inbox_id: z.string().min(1),
+      draft_id: z.string().min(1),
+    }),
+  }, async ({ inbox_id, draft_id }) => callApiTool(callApi, `${inboxPath(inbox_id)}/drafts/${encodeURIComponent(draft_id)}`, { method: "DELETE" }));
+
+  server.registerTool("send_draft", {
+    description: "Send a draft, delivering it as an outbound email. The draft is consumed on success.",
+    inputSchema: z.object({
+      inbox_id: z.string().min(1),
+      draft_id: z.string().min(1),
+    }),
+  }, async ({ inbox_id, draft_id }) => callApiTool(callApi, `${inboxPath(inbox_id)}/drafts/${encodeURIComponent(draft_id)}/send`, { method: "POST", body: {} }));
 
   server.registerTool("list_events", {
     description: "List Onflare Mail events.",

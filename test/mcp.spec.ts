@@ -67,5 +67,36 @@ describe("MCP endpoint", () => {
 
     const callResult = await callTool(5, "list_inboxes", {}) as { result?: { structuredContent?: { inboxes?: Array<{ inbox_id?: string }> } } };
     expect(callResult.result?.structuredContent?.inboxes?.some((inbox) => inbox.inbox_id === "mcp-agent@mail.example.com")).toBe(true);
+
+    const draftResult = await callTool(6, "create_draft", {
+      inbox_id: "mcp-agent@mail.example.com",
+      to: ["person@example.org"],
+      subject: "MCP draft",
+      text: "Drafted through MCP.",
+    }) as { result?: { structuredContent?: { draft_id?: string } } };
+    const draftId = draftResult.result?.structuredContent?.draft_id;
+    expect(draftId).toMatch(/^draft_[a-z0-9]{16}$/);
+
+    const searchResult = await callTool(7, "search_messages", {
+      inbox_id: "mcp-agent@mail.example.com",
+      q: "MCP smoke",
+    }) as { result?: { structuredContent?: { count?: number } } };
+    expect(searchResult.result?.structuredContent?.count).toBe(1);
+
+    const updateResult = await callTool(8, "update_draft", {
+      inbox_id: "mcp-agent@mail.example.com",
+      draft_id: draftId,
+      subject: "MCP draft revised",
+    }) as { result?: { structuredContent?: { subject?: string } } };
+    expect(updateResult.result?.structuredContent?.subject).toBe("MCP draft revised");
+
+    const sendDraftResult = await callTool(9, "send_draft", {
+      inbox_id: "mcp-agent@mail.example.com",
+      draft_id: draftId,
+    }) as { result?: { structuredContent?: { message_id?: string } } };
+    expect(sendDraftResult.result?.structuredContent?.message_id).toMatch(/^<.+@mail.example.com>$/);
+
+    const listResult = await callTool(10, "list_drafts", { inbox_id: "mcp-agent@mail.example.com" }) as { result?: { structuredContent?: { count?: number } } };
+    expect(listResult.result?.structuredContent?.count).toBe(0);
   });
 });

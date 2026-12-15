@@ -76,6 +76,62 @@ type AttachmentRow = {
   created_at: string;
 };
 
+type DraftRow = {
+  draft_id: string;
+  inbox_id: string;
+  thread_id: string | null;
+  in_reply_to: string | null;
+  references_json: string;
+  client_id: string | null;
+  labels_json: string;
+  reply_to_json: string;
+  to_json: string;
+  cc_json: string;
+  bcc_json: string;
+  subject: string | null;
+  preview: string | null;
+  text_body: string | null;
+  html_body: string | null;
+  headers_json: string;
+  attachments_json: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type DraftAttachmentInput = OutboundAttachmentInput;
+
+export type DraftInput = {
+  draftId: string;
+  inboxId: string;
+  threadId?: string | undefined;
+  inReplyTo?: string | undefined;
+  references: string[];
+  clientId?: string | undefined;
+  labels: string[];
+  replyTo: string[];
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject?: string | undefined;
+  text?: string | undefined;
+  html?: string | undefined;
+  headers: Record<string, string>;
+  attachments: DraftAttachmentInput[];
+};
+
+export type DraftPatch = {
+  replyTo?: string[] | null;
+  to?: string[] | null;
+  cc?: string[] | null;
+  bcc?: string[] | null;
+  labels?: string[] | null;
+  subject?: string | null;
+  text?: string | null;
+  html?: string | null;
+  headers?: Record<string, string> | null;
+  attachments?: DraftAttachmentInput[] | null;
+};
+
 type OutboxRow = {
   event_id: string;
   event_type: string;
@@ -272,6 +328,32 @@ export class Mailbox extends DurableObject<Env> {
       )`);
       this.sql.exec("INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (1, ?)", nowIso());
     }
+    if (version < 2) {
+      this.sql.exec(`CREATE TABLE drafts (
+        draft_id TEXT PRIMARY KEY,
+        inbox_id TEXT NOT NULL,
+        thread_id TEXT,
+        in_reply_to TEXT,
+        references_json TEXT NOT NULL,
+        client_id TEXT,
+        labels_json TEXT NOT NULL,
+        reply_to_json TEXT NOT NULL,
+        to_json TEXT NOT NULL,
+        cc_json TEXT NOT NULL,
+        bcc_json TEXT NOT NULL,
+        subject TEXT,
+        preview TEXT,
+        text_body TEXT,
+        html_body TEXT,
+        headers_json TEXT NOT NULL,
+        attachments_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`);
+      this.sql.exec("CREATE UNIQUE INDEX idx_drafts_inbox_client_id ON drafts(inbox_id, client_id) WHERE client_id IS NOT NULL");
+      this.sql.exec("CREATE INDEX idx_drafts_updated ON drafts(updated_at DESC, draft_id DESC)");
+      this.sql.exec("INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (2, ?)", nowIso());
+    }
   }
 
   async ingestInbound(input: IngestInboundInput): Promise<{ message: Record<string, unknown>; created: boolean }> {
@@ -310,10 +392,13 @@ export class Mailbox extends DurableObject<Env> {
         normalizedSubject,
       ).toArray();
       const fromAddress = extractAddress(formatAddress(parsed.from) || input.envelopeFrom);
-      const recipients = formatAddresses(parsed.to).concat(formatAddresses(parsed.cc)).map(extractAddress);
+      // Empty extractions must never participate in matching: "" is not an identity,
+      // so two garbage-extracted addresses sharing it would merge unrelated messages
+      // into one thread.
+      const recipients = formatAddresses(parsed.to).concat(formatAddresses(parsed.cc)).map(extractAddress).filter((address) => address.length > 0);
       threadId = candidates.find((candidate) => {
-        const senders = stringArray(candidate.senders_json).map(extractAddress);
-        const candidateRecipients = stringArray(candidate.recipients_json).map(extractAddress);
+        const senders = stringArray(candidate.senders_json).map(extractAddress).filter((address) => address.length > 0);
+        const candidateRecipients = stringArray(candidate.recipients_json).map(extractAddress).filter((address) => address.length > 0);
         return candidateRecipients.includes(fromAddress) || recipients.some((recipient) => senders.includes(recipient));
       })?.thread_id ?? null;
     }
@@ -548,6 +633,7 @@ export class Mailbox extends DurableObject<Env> {
       inbox_id: row.inbox_id,
       thread_id: row.thread_id,
       message_id: row.message_id,
+      direction: row.direction,
       labels: stringArray(row.labels_json),
       timestamp: row.timestamp,
       from: row.from_addr,
@@ -587,7 +673,7 @@ export class Mailbox extends DurableObject<Env> {
     const offset = Math.max(Number(options.pageToken ?? 0) || 0, 0);
     const direction = options.ascending ? "ASC" : "DESC";
     const rows = this.sql.exec<MessageRow>(
-      `SELECT * FROM messages ORDER BY timestamp ${direction}, created_at ${direction} LIMIT ? OFFSET ?`,
+      `SELECT * FROM messages ORDER BY timestamp ${direction}, created_at ${direction}, message_id ${direction} LIMIT ? OFFSET ?`,
       limit + 1,
       offset,
     ).toArray();
@@ -603,6 +689,76 @@ export class Mailbox extends DurableObject<Env> {
   getMessage(messageId: string): Record<string, unknown> | null {
     const row = firstRow(this.sql.exec<MessageRow>("SELECT * FROM messages WHERE message_id = ?", messageId));
     return row ? this.serializeMessage(row) : null;
+  }
+
+  searchMessages(options: {
+    query?: string | undefined;
+    from?: string | undefined;
+    to?: string | undefined;
+    subject?: string | undefined;
+    dateStart?: string | undefined;
+    dateEnd?: string | undefined;
+    direction?: string | undefined;
+    hasAttachment?: boolean | undefined;
+    limit?: number | undefined;
+    pageToken?: string | undefined;
+    ascending?: boolean | undefined;
+  }): Record<string, unknown> {
+    const limit = Math.min(Math.max(options.limit ?? 50, 1), 100);
+    const offset = Math.max(Number(options.pageToken ?? 0) || 0, 0);
+    const directionSort = options.ascending ? "ASC" : "DESC";
+    const conditions: string[] = [];
+    const params: (string | number)[] = [];
+    const like = (value: string): string => `%${value.replace(/[\\%_]/g, (character) => `\\${character}`)}%`;
+    if (typeof options.query === "string" && options.query.trim()) {
+      const pattern = like(options.query.trim());
+      conditions.push("(subject LIKE ? ESCAPE '\\' OR text_body LIKE ? ESCAPE '\\' OR html_body LIKE ? ESCAPE '\\')");
+      params.push(pattern, pattern, pattern);
+    }
+    if (typeof options.from === "string" && options.from.trim()) {
+      conditions.push("from_addr LIKE ? ESCAPE '\\'");
+      params.push(like(options.from.trim()));
+    }
+    if (typeof options.to === "string" && options.to.trim()) {
+      const pattern = like(options.to.trim());
+      conditions.push("(to_json LIKE ? ESCAPE '\\' OR cc_json LIKE ? ESCAPE '\\' OR bcc_json LIKE ? ESCAPE '\\')");
+      params.push(pattern, pattern, pattern);
+    }
+    if (typeof options.subject === "string" && options.subject.trim()) {
+      conditions.push("subject LIKE ? ESCAPE '\\'");
+      params.push(like(options.subject.trim()));
+    }
+    if (typeof options.dateStart === "string" && options.dateStart) {
+      conditions.push("timestamp >= ?");
+      params.push(options.dateStart);
+    }
+    if (typeof options.dateEnd === "string" && options.dateEnd) {
+      conditions.push("timestamp <= ?");
+      params.push(options.dateEnd);
+    }
+    if (options.direction === "inbound" || options.direction === "outbound") {
+      conditions.push("direction = ?");
+      params.push(options.direction);
+    }
+    if (options.hasAttachment === true) {
+      conditions.push("EXISTS (SELECT 1 FROM attachments WHERE attachments.message_id = messages.message_id)");
+    } else if (options.hasAttachment === false) {
+      conditions.push("NOT EXISTS (SELECT 1 FROM attachments WHERE attachments.message_id = messages.message_id)");
+    }
+    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+    const rows = this.sql.exec<MessageRow>(
+      `SELECT * FROM messages ${where} ORDER BY timestamp ${directionSort}, created_at ${directionSort}, message_id ${directionSort} LIMIT ? OFFSET ?`,
+      ...params,
+      limit + 1,
+      offset,
+    ).toArray();
+    const page = rows.slice(0, limit);
+    return {
+      count: page.length,
+      limit,
+      ...(rows.length > limit ? { next_page_token: String(offset + limit) } : {}),
+      messages: page.map((row) => this.serializeMessageItem(row)),
+    };
   }
 
 
@@ -763,7 +919,7 @@ export class Mailbox extends DurableObject<Env> {
           thread_id: input.threadId,
           message_id: input.providerMessageId,
           timestamp: input.timestamp,
-          recipients: [...input.to, ...input.cc, ...input.bcc].map(extractAddress),
+          recipients: [...input.to, ...input.cc, ...input.bcc].map(extractAddress).filter((address) => address.length > 0),
         },
       }, now);
     });
@@ -771,6 +927,279 @@ export class Mailbox extends DurableObject<Env> {
     const message = this.getMessage(input.providerMessageId);
     if (!message) throw new Error("outbound message missing after finalize");
     return message;
+  }
+
+  serializeDraft(row: DraftRow, full: boolean): Record<string, unknown> {
+    const attachments = jsonArray(row.attachments_json).map((attachment) => {
+      const record = attachment as Record<string, unknown>;
+      const { r2_key: _r2Key, ...rest } = record;
+      return rest;
+    });
+    return {
+      inbox_id: row.inbox_id,
+      draft_id: row.draft_id,
+      labels: stringArray(row.labels_json),
+      ...(row.client_id ? { client_id: row.client_id } : {}),
+      ...(stringArray(row.reply_to_json).length ? { reply_to: stringArray(row.reply_to_json) } : {}),
+      ...(stringArray(row.to_json).length ? { to: stringArray(row.to_json) } : {}),
+      ...(stringArray(row.cc_json).length ? { cc: stringArray(row.cc_json) } : {}),
+      ...(stringArray(row.bcc_json).length ? { bcc: stringArray(row.bcc_json) } : {}),
+      ...(row.subject ? { subject: row.subject } : {}),
+      ...(row.preview ? { preview: row.preview } : {}),
+      ...(full && row.text_body !== null ? { text: row.text_body } : {}),
+      ...(full && row.html_body !== null ? { html: row.html_body } : {}),
+      ...(attachments.length ? { attachments } : {}),
+      ...(row.in_reply_to ? { in_reply_to: row.in_reply_to } : {}),
+      ...(row.thread_id ? { thread_id: row.thread_id } : {}),
+      ...(stringArray(row.references_json).length ? { references: stringArray(row.references_json) } : {}),
+      ...(jsonObject(row.headers_json) && Object.keys(jsonObject(row.headers_json) ?? {}).length ? { headers: jsonObject(row.headers_json) } : {}),
+      updated_at: row.updated_at,
+      created_at: row.created_at,
+    };
+  }
+
+  draftAttachmentKey(inboxId: string, draftId: string, attachmentId: string): string {
+    return `draft-attachments/${encodeURIComponent(inboxId)}/${encodeURIComponent(draftId)}/${attachmentId}`;
+  }
+
+  async storeDraftAttachments(inboxId: string, draftId: string, attachments: DraftAttachmentInput[]): Promise<string> {
+    const metadata: Record<string, unknown>[] = [];
+    const writtenKeys: string[] = [];
+    try {
+      for (const attachment of attachments) {
+        const attachmentId = crypto.randomUUID();
+        const r2Key = this.draftAttachmentKey(inboxId, draftId, attachmentId);
+        await this.env.EMAIL_BUCKET.put(r2Key, attachmentBody(attachment.content), {
+          httpMetadata: { contentType: attachment.contentType },
+        });
+        writtenKeys.push(r2Key);
+        metadata.push({
+          attachment_id: attachmentId,
+          filename: attachment.filename,
+          size: attachmentSize(attachment.content),
+          content_type: attachment.contentType,
+          content_disposition: attachment.contentDisposition,
+          ...(attachment.contentId ? { content_id: attachment.contentId } : {}),
+          r2_key: r2Key,
+        });
+      }
+    } catch (error) {
+      // A mid-loop failure leaves the objects written so far referenced nowhere;
+      // delete them best-effort before propagating.
+      if (writtenKeys.length) {
+        try {
+          await this.env.EMAIL_BUCKET.delete(writtenKeys);
+        } catch {
+          // Orphaned objects are acceptable garbage.
+        }
+      }
+      throw error;
+    }
+    return JSON.stringify(metadata);
+  }
+
+  async deleteDraftAttachmentObjects(row: DraftRow): Promise<void> {
+    const keys = jsonArray(row.attachments_json)
+      .map((attachment) => (attachment as Record<string, unknown>).r2_key)
+      .filter((key): key is string => typeof key === "string");
+    if (keys.length) await this.env.EMAIL_BUCKET.delete(keys);
+  }
+
+  async createDraft(input: DraftInput): Promise<Record<string, unknown>> {
+    const now = nowIso();
+    const attachmentsJson = await this.storeDraftAttachments(input.inboxId, input.draftId, input.attachments);
+    const preview = previewText(input.text ?? (input.html ? input.html.replace(/<[^>]+>/g, "") : ""));
+    try {
+      this.sql.exec(
+        `INSERT INTO drafts (draft_id, inbox_id, thread_id, in_reply_to, references_json, client_id, labels_json, reply_to_json, to_json, cc_json, bcc_json, subject, preview, text_body, html_body, headers_json, attachments_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        input.draftId,
+        input.inboxId,
+        input.threadId ?? null,
+        input.inReplyTo ?? null,
+        JSON.stringify(input.references),
+        input.clientId ?? null,
+        JSON.stringify(input.labels),
+        JSON.stringify(input.replyTo),
+        JSON.stringify(input.to),
+        JSON.stringify(input.cc),
+        JSON.stringify(input.bcc),
+        input.subject ?? null,
+        preview || null,
+        input.text ?? null,
+        input.html ?? null,
+        JSON.stringify(input.headers),
+        attachmentsJson,
+        now,
+        now,
+      );
+    } catch (error) {
+      // A concurrent create with the same client_id can win the race between the caller's
+      // lookup and this insert. Treat exactly that constraint violation as idempotency, not error.
+      const message = error instanceof Error ? error.message : String(error);
+      const clientIdConflict = input.clientId !== undefined
+        && message.includes("UNIQUE constraint failed")
+        && message.includes("client_id");
+      const existing = clientIdConflict
+        ? firstRow(this.sql.exec<DraftRow>("SELECT * FROM drafts WHERE inbox_id = ? AND client_id = ?", input.inboxId, input.clientId ?? ""))
+        : undefined;
+      // Whatever happens next, this attempt's freshly written attachment objects end up
+      // referenced nowhere — on conflict recovery the winning request owns the draft, and
+      // on any other failure the draft never exists. Best-effort cleanup either way.
+      const orphanKeys = jsonArray(attachmentsJson)
+        .map((attachment) => (attachment as Record<string, unknown>).r2_key)
+        .filter((key): key is string => typeof key === "string");
+      if (orphanKeys.length) {
+        try {
+          await this.env.EMAIL_BUCKET.delete(orphanKeys);
+        } catch {
+          // Orphaned objects are acceptable garbage.
+        }
+      }
+      if (!clientIdConflict || !existing) throw error;
+      return this.serializeDraft(existing, true);
+    }
+    const row = firstRow(this.sql.exec<DraftRow>("SELECT * FROM drafts WHERE draft_id = ?", input.draftId));
+    if (!row) throw new Error("draft missing after create");
+    return this.serializeDraft(row, true);
+  }
+
+  findDraftByClientId(inboxId: string, clientId: string): Record<string, unknown> | null {
+    const row = firstRow(this.sql.exec<DraftRow>("SELECT * FROM drafts WHERE inbox_id = ? AND client_id = ?", inboxId, clientId));
+    return row ? this.serializeDraft(row, true) : null;
+  }
+
+  getDraft(draftId: string): Record<string, unknown> | null {
+    const row = firstRow(this.sql.exec<DraftRow>("SELECT * FROM drafts WHERE draft_id = ?", draftId));
+    return row ? this.serializeDraft(row, true) : null;
+  }
+
+  listDrafts(options: { limit?: number | undefined; pageToken?: string | undefined }): Record<string, unknown> {
+    const limit = Math.min(Math.max(options.limit ?? 50, 1), 100);
+    // Keyset pagination over (updated_at, draft_id): editing a draft moves it ahead of the cursor
+    // rather than shifting rows across offset page boundaries. Duplicates are impossible, and skips
+    // are confined to a not-yet-seen row edited mid-scan jumping ahead of the cursor — versus offset
+    // pagination, where one edit shifts arbitrary bystander rows across page boundaries.
+    let cursorUpdatedAt: string | null = null;
+    let cursorDraftId: string | null = null;
+    if (options.pageToken) {
+      const separator = options.pageToken.indexOf("|");
+    if (separator > 0) {
+      // Tokens are opaque server output: anything whose cursor half is not exactly an ISO
+      // timestamp is malformed and restarts the scan — matching the lenient offset behavior
+      // elsewhere instead of silently truncating at a garbage cursor position.
+      const candidateUpdatedAt = options.pageToken.slice(0, separator);
+      if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(candidateUpdatedAt)) {
+        cursorUpdatedAt = candidateUpdatedAt;
+        cursorDraftId = options.pageToken.slice(separator + 1);
+      }
+    }
+    }
+    const rows = (cursorUpdatedAt !== null && cursorDraftId
+      ? this.sql.exec<DraftRow>(
+        "SELECT * FROM drafts WHERE updated_at < ? OR (updated_at = ? AND draft_id < ?) ORDER BY updated_at DESC, draft_id DESC LIMIT ?",
+        cursorUpdatedAt,
+        cursorUpdatedAt,
+        cursorDraftId,
+        limit + 1,
+      )
+      : this.sql.exec<DraftRow>(
+        "SELECT * FROM drafts ORDER BY updated_at DESC, draft_id DESC LIMIT ?",
+        limit + 1,
+      )).toArray();
+    const page = rows.slice(0, limit);
+    const last = page[page.length - 1];
+    return {
+      count: page.length,
+      limit,
+      ...(rows.length > limit && last ? { next_page_token: `${last.updated_at}|${last.draft_id}` } : {}),
+      drafts: page.map((row) => this.serializeDraft(row, false)),
+    };
+  }
+
+  async updateDraft(draftId: string, patch: DraftPatch): Promise<Record<string, unknown> | null> {
+    const row = firstRow(this.sql.exec<DraftRow>("SELECT * FROM drafts WHERE draft_id = ?", draftId));
+    if (!row) return null;
+    const next = {
+      replyTo: patch.replyTo === undefined ? stringArray(row.reply_to_json) : patch.replyTo ?? [],
+      to: patch.to === undefined ? stringArray(row.to_json) : patch.to ?? [],
+      cc: patch.cc === undefined ? stringArray(row.cc_json) : patch.cc ?? [],
+      bcc: patch.bcc === undefined ? stringArray(row.bcc_json) : patch.bcc ?? [],
+      labels: patch.labels === undefined ? stringArray(row.labels_json) : patch.labels ?? [],
+      subject: patch.subject === undefined ? row.subject : patch.subject,
+      text: patch.text === undefined ? row.text_body : patch.text,
+      html: patch.html === undefined ? row.html_body : patch.html,
+      headers: patch.headers === undefined ? (jsonObject(row.headers_json) ?? {}) : patch.headers ?? {},
+    };
+    let attachmentsJson = row.attachments_json;
+    if (patch.attachments !== undefined) {
+      // Write-then-update-then-delete: a failure mid-sequence leaves orphaned objects (harmless)
+      // rather than a row referencing deleted objects (unusable draft).
+      attachmentsJson = await this.storeDraftAttachments(row.inbox_id, draftId, patch.attachments ?? []);
+    }
+    const preview = previewText(next.text ?? (next.html ? next.html.replace(/<[^>]+>/g, "") : ""));
+    this.sql.exec(
+      `UPDATE drafts SET labels_json = ?, reply_to_json = ?, to_json = ?, cc_json = ?, bcc_json = ?, subject = ?, preview = ?, text_body = ?, html_body = ?, headers_json = ?, attachments_json = ?, updated_at = ?
+       WHERE draft_id = ?`,
+      JSON.stringify(next.labels),
+      JSON.stringify(next.replyTo),
+      JSON.stringify(next.to),
+      JSON.stringify(next.cc),
+      JSON.stringify(next.bcc),
+      next.subject,
+      preview || null,
+      next.text,
+      next.html,
+      JSON.stringify(next.headers),
+      attachmentsJson,
+      nowIso(),
+      draftId,
+    );
+    if (patch.attachments !== undefined) {
+      try {
+        await this.deleteDraftAttachmentObjects(row);
+      } catch {
+        // Orphaned objects are acceptable garbage; the draft itself is consistent.
+      }
+    }
+    const updated = firstRow(this.sql.exec<DraftRow>("SELECT * FROM drafts WHERE draft_id = ?", draftId));
+    return updated ? this.serializeDraft(updated, true) : null;
+  }
+
+  async deleteDraft(draftId: string): Promise<boolean> {
+    const row = firstRow(this.sql.exec<DraftRow>("SELECT * FROM drafts WHERE draft_id = ?", draftId));
+    if (!row) return false;
+    this.sql.exec("DELETE FROM drafts WHERE draft_id = ?", draftId);
+    try {
+      await this.deleteDraftAttachmentObjects(row);
+    } catch {
+      // Orphaned objects are acceptable garbage; the draft itself is gone.
+    }
+    return true;
+  }
+
+  async prepareDraftSend(draftId: string): Promise<{
+    draft: Record<string, unknown>;
+    attachments: DraftAttachmentInput[];
+  } | null> {
+    const row = firstRow(this.sql.exec<DraftRow>("SELECT * FROM drafts WHERE draft_id = ?", draftId));
+    if (!row) return null;
+    const attachments: DraftAttachmentInput[] = [];
+    for (const item of jsonArray(row.attachments_json)) {
+      const metadata = item as Record<string, unknown>;
+      const r2Key = typeof metadata.r2_key === "string" ? metadata.r2_key : null;
+      if (!r2Key) continue;
+      const object = await this.env.EMAIL_BUCKET.get(r2Key);
+      if (!object) throw new Error(`draft attachment object missing: ${r2Key}`);
+      attachments.push({
+        filename: typeof metadata.filename === "string" ? metadata.filename : "attachment",
+        contentType: typeof metadata.content_type === "string" ? metadata.content_type : "application/octet-stream",
+        contentDisposition: metadata.content_disposition === "inline" ? "inline" : "attachment",
+        ...(typeof metadata.content_id === "string" ? { contentId: metadata.content_id } : {}),
+        content: await object.arrayBuffer(),
+      });
+    }
+    return { draft: this.serializeDraft(row, true), attachments };
   }
 
   recordOutboundOperation(operationId: string, request: unknown, threadId: string): void {
@@ -825,7 +1254,7 @@ export class Mailbox extends DurableObject<Env> {
           thread_id: row.thread_id,
           message_id: row.message_id,
           timestamp: input.timestamp,
-          recipients: input.recipient ? [input.recipient] : stringArray(row.to_json).map(extractAddress),
+          recipients: input.recipient ? [input.recipient] : stringArray(row.to_json).map(extractAddress).filter((address) => address.length > 0),
         },
       }, now);
     });

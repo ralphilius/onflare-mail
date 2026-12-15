@@ -14,6 +14,14 @@ _Avoid_: account, tenant, workspace
 A bearer credential that authenticates access to resources belonging to an Organization.
 _Avoid_: token, password, secret
 
+**Control Panel**:
+The browser interface for operating one deployment.
+_Avoid_: console, dashboard, customer portal
+
+**Admin Session**:
+The time-limited browser credential used by the Control Panel, distinct from an API Key.
+_Avoid_: login token, cookie session, user account
+
 **Deployment Domain**:
 The operator-controlled email domain on which inbox addresses are created.
 _Avoid_: custom domain, sending domain alone, root domain
@@ -49,6 +57,10 @@ _Avoid_: raw email alone, MIME blob
 **Reply Extraction**:
 The derived body content of a reply after quoted history and common boilerplate have been removed. Extraction is heuristic and never replaces the original body.
 _Avoid_: clean text, parsed body, AI summary
+
+**Draft**:
+An unsent outbound composition belonging to an Inbox, editable until it is sent or discarded. Reply drafts derive recipients, subject, and threading from the referenced Message; sending a Draft removes it and produces a Message.
+_Avoid_: template, outbox item, pending send
 
 ### Events and integrations
 

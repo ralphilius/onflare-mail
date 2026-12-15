@@ -1,11 +1,11 @@
 import { AgentMailClient } from "agentmail";
 
 const baseUrl = process.env.OPENAGENTMAIL_BASE_URL ?? "https://onflare-mail.example.com";
-const apiKey = process.env.ROOT_API_KEY;
+const apiKey = process.env.API_KEY;
 const liveSend = process.argv.includes("--live-send");
 const recipient = process.env.SMOKE_RECIPIENT ?? "recipient@example.com";
 
-if (!apiKey) throw new Error("ROOT_API_KEY is required");
+if (!apiKey) throw new Error("API_KEY is required");
 
 function assert(condition, message) {
   if (!condition) throw new Error(`SDK smoke assertion failed: ${message}`);

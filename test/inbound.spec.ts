@@ -84,4 +84,27 @@ describe("inbound email ingestion", () => {
     expect(storedReply.status).toBe(200);
     expect((await storedReply.json() as Record<string, unknown>).to).toEqual(["sender@example.org"]);
   });
+
+  it("decodes percent-encoded message IDs exactly once", async () => {
+    const inboxId = await createInbox("inbound-percent");
+    const messageId = "<percent%25@example.org>";
+    const raw = [
+      "From: Sender Person <sender@example.org>",
+      `To: ${inboxId}`,
+      "Subject: Percent encoded",
+      `Message-ID: ${messageId}`,
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "Encoded message ID regression.",
+      "",
+    ].join("\r\n");
+
+    const ctx = createExecutionContext();
+    await worker.email?.(inboundMessage(raw, "sender@example.org", inboxId), env, ctx);
+    await waitOnExecutionContext(ctx);
+
+    const response = await SELF.fetch(`http://localhost/v0/inboxes/${encodeURIComponent(inboxId)}/messages/${encodeURIComponent(messageId)}`, { headers: auth });
+    expect(response.status).toBe(200);
+    expect((await response.json() as Record<string, unknown>).message_id).toBe(messageId);
+  });
 });

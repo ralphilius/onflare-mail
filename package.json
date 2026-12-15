@@ -5,6 +5,16 @@
   "description": "Cloudflare-native, source-available programmable email inboxes for AI agents",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
+  "cloudflare": {
+    "bindings": {
+      "ADMIN_INITIAL_PASSWORD": {
+        "description": "Initial control-panel password, 12-4096 characters. You sign in once with it and immediately choose your own password, so use a random throwaway value such as `openssl rand -hex 24`."
+      },
+      "DEPLOYMENT_DOMAIN": {
+        "description": "Domain your inboxes receive email at, for example agents.example.com. It must be a domain on your Cloudflare account. You can change it later in the Worker settings."
+      }
+    }
+  },
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",

@@ -1,4 +1,4 @@
-import { ControlPlane, type ControlPlaneValue } from "./control-plane-do";
+import { ControlPlane, type AdminLoginInput, type AdminLoginResult, type AdminPasswordChangeInput, type AdminPasswordChangeResult, type ControlPlaneValue } from "./control-plane-do";
 
 type Rows<T> = {
   results: T[];
@@ -43,6 +43,18 @@ class ControlPlaneDatabase {
 
   prepare(sql: string): ControlPlaneStatement {
     return new ControlPlaneStatement(this.stub, sql);
+  }
+
+  loginAdmin(input: AdminLoginInput): Promise<AdminLoginResult> {
+    return this.stub.loginAdmin(input);
+  }
+
+  changeAdminPassword(input: AdminPasswordChangeInput): Promise<AdminPasswordChangeResult> {
+    return this.stub.changeAdminPassword(input);
+  }
+
+  getOrCreateDeploymentSecret(key: string): Promise<string> {
+    return this.stub.getOrCreateDeploymentSecret(key);
   }
 }
 

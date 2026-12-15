@@ -29,7 +29,8 @@ Visitors arrive from HN/GitHub/search, scan fast, and judge credibility by speci
 ## Capabilities and Constraints
 
 - Onflare Mail facts available for copy: API-key-authenticated inboxes, inbound via Cloudflare Email Routing, outbound via Email Service, message/thread APIs, signed raw-message and attachment downloads, events and signed webhooks, remote MCP endpoint, AgentMail-compatible `/v0` subset, Onflare Source License 1.0.
-- Confirmed limits (honest copy may use them): single org/deployment domain, no console yet, no IMAP/SMTP.
+- The control panel being introduced here is a single-organization operator panel for one deployment, not a multi-tenant customer dashboard.
+- Confirmed limits (honest copy may use them): single org/deployment domain, no IMAP/SMTP.
 - URL structure committed: onflare.dev (umbrella) → onflare.dev/mail (product) ; mail.onflare.dev redirects to /mail until a dashboard exists.
 - Undecided: future product names beyond mail; whether a newsletter/waitlist exists (do not fabricate signup forms with real backends — prototype may show intent only).
 

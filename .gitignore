@@ -1,6 +1,7 @@
 node_modules/
 .wrangler/
 .dev.vars
+deploy-secrets
 wrangler.local.jsonc
 dist/
 coverage/
